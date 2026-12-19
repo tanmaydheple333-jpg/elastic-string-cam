@@ -1,0 +1,385 @@
+<!DOCTYPE html>
+<html lang="mr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Elastic String Cam — Dual Hand Web</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%; height: 100%; overflow: hidden;
+      background: #090a0f;
+      color: #f8fafc;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      user-select: none;
+    }
+    #video {
+      position: fixed; inset: 0; width: 100%; height: 100%;
+      object-fit: cover; transform: scaleX(-1);
+      opacity: 0; pointer-events: none;
+    }
+    #stage {
+      position: fixed; inset: 0; width: 100%; height: 100%;
+      display: block; touch-action: none;
+    }
+    .hud-top {
+      position: fixed; top: 14px; left: 14px; right: 14px; z-index: 20;
+      display: flex; justify-content: space-between; align-items: center;
+      pointer-events: none;
+    }
+    .tag {
+      font-size: 10.5px; font-weight: 700; letter-spacing: 0.14em; text-transform: uppercase;
+      color: rgba(255, 255, 255, 0.78);
+      background: rgba(10, 12, 18, 0.42);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      backdrop-filter: blur(10px);
+      padding: 6px 12px; border-radius: 999px;
+    }
+    .dock {
+      position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); z-index: 25;
+      display: flex; gap: 8px; align-items: center;
+      background: rgba(10, 12, 18, 0.56);
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      backdrop-filter: blur(14px);
+      padding: 7px 10px; border-radius: 999px;
+      box-shadow: 0 16px 40px rgba(0, 0, 0, 0.45);
+    }
+    button {
+      background: rgba(255, 255, 255, 0.08);
+      color: #f8fafc;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      padding: 8px 16px; border-radius: 999px;
+      font-size: 11.5px; font-weight: 700; letter-spacing: 0.06em;
+      cursor: pointer; transition: 0.18s ease;
+    }
+    button:hover { background: rgba(255, 255, 255, 0.16); }
+    button.live {
+      background: #ffffff; color: #090a0f; border-color: #ffffff;
+    }
+    .caption {
+      position: fixed; left: 50%; bottom: 72px; transform: translateX(-50%); z-index: 20;
+      font-size: 10px; font-weight: 600; letter-spacing: 0.2em; text-transform: uppercase;
+      color: rgba(255, 255, 255, 0.52); white-space: nowrap; pointer-events: none;
+    }
+  </style>
+</head>
+<body>
+  <video id="video" playsinline muted autoplay></video>
+  <canvas id="stage"></canvas>
+
+  <div class="hud-top">
+    <div class="tag" id="statusTag">STRING WEB · STANDBY</div>
+    <div class="tag" id="tensionTag">TENSION 0%</div>
+  </div>
+
+  <div class="caption">ELASTIC STRING MESH · STRETCH TO SNAP</div>
+
+  <div class="dock">
+    <button class="live" id="btnCam">START CAM</button>
+    <button id="btnSnap">SNAP</button>
+    <button id="btnPalette">PALETTE</button>
+  </div>
+
+  <script type="module">
+    import { FilesetResolver, HandLandmarker } from 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/+esm';
+
+    const video = document.getElementById('video');
+    const stage = document.getElementById('stage');
+    const ctx = stage.getContext('2d');
+
+    const btnCam = document.getElementById('btnCam');
+    const btnSnap = document.getElementById('btnSnap');
+    const btnPalette = document.getElementById('btnPalette');
+    const statusTag = document.getElementById('statusTag');
+    const tensionTag = document.getElementById('tensionTag');
+
+    const PALETTES = [
+      ['#fde68a', '#f9a8d4', '#67e8f9', '#86efac'], // Fairy pastel (video look)
+      ['#38bdf8', '#a855f7', '#f472b6', '#facc15'], // Prism studio
+      ['#e2e8f0', '#93c5fd', '#c4b5fd', '#fbcfe8']  // Silk pearl
+    ];
+    let paletteIdx = 0;
+
+    // Pairs connecting Hand A & Hand B landmarks (tips + knuckles + wrist)
+    const STRING_PAIRS = [
+      [0,0], [4,4], [8,8], [12,12], [16,16], [20,20],
+      [4,8], [8,12], [12,16], [16,20],
+      [5,9], [9,13], [13,17],
+      [8,4], [12,8], [16,12], [20,16],
+      [0,8], [0,12], [0,16], [4,20]
+    ];
+
+    const HAND_BONES = [
+      [0,1],[1,2],[2,3],[3,4],
+      [0,5],[5,6],[6,7],[7,8],
+      [5,9],[9,10],[10,11],[11,12],
+      [9,13],[13,14],[14,15],[15,16],
+      [13,17],[17,18],[18,19],[19,20],
+      [0,17]
+    ];
+
+    // Spring midpoints for realistic sag & snap wave
+    const springs = STRING_PAIRS.map(() => ({
+      offsetX: 0,
+      offsetY: 0,
+      vx: 0,
+      vy: 0,
+      snapped: 0
+    }));
+
+    let handLandmarker = null;
+    let stream = null;
+    let running = false;
+    let lastVideoTime = -1;
+    let smoothHands = [];
+    let flashAlpha = 0;
+
+    function resize() {
+      const dpr = Math.min(devicePixelRatio || 1, 2);
+      stage.width = Math.floor(innerWidth * dpr);
+      stage.height = Math.floor(innerHeight * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+    addEventListener('resize', resize);
+    resize();
+
+    async function initModel() {
+      if (handLandmarker) return handLandmarker;
+      statusTag.textContent = 'LOADING MODEL...';
+      const vision = await FilesetResolver.forVisionTasks(
+        'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm'
+      );
+      handLandmarker = await HandLandmarker.createFromOptions(vision, {
+        baseOptions: {
+          modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',
+          delegate: 'GPU'
+        },
+        runningMode: 'VIDEO',
+        numHands: 2
+      });
+      return handLandmarker;
+    }
+
+    async function toggleCam() {
+      if (running) {
+        stream?.getTracks().forEach((t) => t.stop());
+        stream = null;
+        running = false;
+        smoothHands = [];
+        btnCam.textContent = 'START CAM';
+        btnCam.classList.add('live');
+        statusTag.textContent = 'STRING WEB · STANDBY';
+        return;
+      }
+      try {
+        await initModel();
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } },
+          audio: false
+        });
+        video.srcObject = stream;
+        await video.play();
+        running = true;
+        btnCam.textContent = 'STOP';
+        btnCam.classList.remove('live');
+        statusTag.textContent = 'DUAL HAND · ACTIVE';
+      } catch {
+        statusTag.textContent = 'CAM BLOCKED';
+      }
+    }
+
+    function triggerSnapImpulse() {
+      flashAlpha = 0.25;
+      for (const s of springs) {
+        const ang = Math.random() * Math.PI * 2;
+        const mag = 26 + Math.random() * 44;
+        s.vx += Math.cos(ang) * mag;
+        s.vy += Math.sin(ang) * mag;
+        s.snapped = 1;
+      }
+    }
+
+    btnCam.addEventListener('click', toggleCam);
+    btnSnap.addEventListener('click', triggerSnapImpulse);
+    btnPalette.addEventListener('click', () => {
+      paletteIdx = (paletteIdx + 1) % PALETTES.length;
+    });
+
+    function smoothLandmarks(rawHands, w, h) {
+      return rawHands.map((lm, hIdx) => {
+        const pts = lm.map((p) => ({ x: (1 - p.x) * w, y: p.y * h }));
+        if (!smoothHands[hIdx] || smoothHands[hIdx].length !== pts.length) {
+          smoothHands[hIdx] = pts;
+          return pts;
+        }
+        return pts.map((p, i) => {
+          const prev = smoothHands[hIdx][i];
+          const nx = prev.x + (p.x - prev.x) * 0.42;
+          const ny = prev.y + (p.y - prev.y) * 0.42;
+          return { x: nx, y: ny };
+        });
+      });
+    }
+
+    function drawFairyHand(pts, colors) {
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+
+      // Delicate bone filaments
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.16)';
+      ctx.lineWidth = 1;
+      for (const [a, b] of HAND_BONES) {
+        ctx.beginPath();
+        ctx.moveTo(pts[a].x, pts[a].y);
+        ctx.lineTo(pts[b].x, pts[b].y);
+        ctx.stroke();
+      }
+
+      // Glowing fairy-light landmark nodes
+      for (let i = 0; i < pts.length; i++) {
+        const p = pts[i];
+        const isTip = [4, 8, 12, 16, 20].includes(i);
+        const col = colors[i % colors.length];
+        const rad = isTip ? 5.2 : 2.7;
+
+        const g = ctx.createRadialGradient(p.x, p.y, 0.5, p.x, p.y, rad * 3.4);
+        g.addColorStop(0, '#ffffff');
+        g.addColorStop(0.35, col);
+        g.addColorStop(1, 'rgba(255,255,255,0)');
+
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, rad * 3.4, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    function drawElasticWeb(handA, handB, colors, w, h) {
+      const maxSpan = Math.hypot(w, h) * 0.68;
+      let avgTension = 0;
+
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+
+      STRING_PAIRS.forEach(([iA, iB], idx) => {
+        const a = handA[iA];
+        const b = handB[iB];
+        const s = springs[idx];
+
+        const dist = Math.hypot(b.x - a.x, b.y - a.y);
+        const tension = Math.min(1, dist / maxSpan);
+        avgTension += tension;
+
+        // Auto-snap burst when stretched hard
+        if (tension > 0.92 && s.snapped < 0.15) {
+          s.snapped = 1;
+          s.vy += (Math.random() - 0.5) * 32;
+        }
+
+        // Spring physics with gentle gravity sag
+        const sag = (1 - tension) * 24;
+        const targetX = 0;
+        const targetY = sag;
+        s.vx += (targetX - s.offsetX) * 0.08;
+        s.vy += (targetY - s.offsetY) * 0.08;
+        s.vx *= 0.86;
+        s.vy *= 0.86;
+        s.offsetX += s.vx;
+        s.offsetY += s.vy;
+        s.snapped *= 0.92;
+
+        const midX = (a.x + b.x) * 0.5 + s.offsetX;
+        const midY = (a.y + b.y) * 0.5 + s.offsetY;
+
+        const col = colors[idx % colors.length];
+        const grad = ctx.createLinearGradient(a.x, a.y, b.x, b.y);
+        grad.addColorStop(0, col);
+        grad.addColorStop(0.5, s.snapped > 0.25 ? '#ffffff' : 'rgba(255,255,255,0.72)');
+        grad.addColorStop(1, colors[(idx + 1) % colors.length]);
+
+        // Outer bloom thread
+        ctx.strokeStyle = grad;
+        ctx.globalAlpha = 0.22 + tension * 0.35 + s.snapped * 0.3;
+        ctx.lineWidth = 2.4 + s.snapped * 2.5;
+        ctx.beginPath();
+        ctx.moveTo(a.x, a.y);
+        ctx.quadraticCurveTo(midX, midY, b.x, b.y);
+        ctx.stroke();
+
+        // Crisp core filament
+        ctx.globalAlpha = 0.55 + tension * 0.38;
+        ctx.lineWidth = 0.95;
+        ctx.beginPath();
+        ctx.moveTo(a.x, a.y);
+        ctx.quadraticCurveTo(midX, midY, b.x, b.y);
+        ctx.stroke();
+      });
+
+      ctx.restore();
+
+      const pct = Math.round((avgTension / STRING_PAIRS.length) * 100);
+      tensionTag.textContent = `TENSION ${pct}%`;
+    }
+
+    function render() {
+      requestAnimationFrame(render);
+      const w = innerWidth;
+      const h = innerHeight;
+      const colors = PALETTES[paletteIdx];
+
+      ctx.clearRect(0, 0, w, h);
+
+      if (running && video.readyState >= 2) {
+        ctx.save();
+        ctx.translate(w, 0);
+        ctx.scale(-1, 1);
+        ctx.filter = 'contrast(1.06) saturate(0.92) brightness(0.94)';
+        ctx.drawImage(video, 0, 0, w, h);
+        ctx.restore();
+
+        if (handLandmarker && video.currentTime !== lastVideoTime) {
+          lastVideoTime = video.currentTime;
+          const res = handLandmarker.detectForVideo(video, performance.now());
+          const raw = res.landmarks || [];
+          smoothHands = raw.length ? smoothLandmarks(raw, w, h) : [];
+        }
+      } else {
+        const bg = ctx.createRadialGradient(w * 0.5, h * 0.4, 20, w * 0.5, h * 0.5, Math.max(w, h) * 0.75);
+        bg.addColorStop(0, '#181b26');
+        bg.addColorStop(1, '#07080d');
+        ctx.fillStyle = bg;
+        ctx.fillRect(0, 0, w, h);
+      }
+
+      // Cinematic vignette
+      const vig = ctx.createRadialGradient(w * 0.5, h * 0.5, Math.min(w, h) * 0.28, w * 0.5, h * 0.5, Math.max(w, h) * 0.75);
+      vig.addColorStop(0, 'rgba(0,0,0,0)');
+      vig.addColorStop(1, 'rgba(4,5,10,0.58)');
+      ctx.fillStyle = vig;
+      ctx.fillRect(0, 0, w, h);
+
+      if (smoothHands.length >= 2) {
+        drawElasticWeb(smoothHands[0], smoothHands[1], colors, w, h);
+        statusTag.textContent = 'STRING WEB · STRETCHED';
+      } else if (smoothHands.length === 1) {
+        tensionTag.textContent = '1 HAND';
+        statusTag.textContent = 'SHOW SECOND HAND';
+      } else {
+        tensionTag.textContent = 'TENSION 0%';
+      }
+
+      for (const pts of smoothHands) {
+        drawFairyHand(pts, colors);
+      }
+
+      if (flashAlpha > 0.01) {
+        ctx.fillStyle = `rgba(255,255,255,${flashAlpha})`;
+        ctx.fillRect(0, 0, w, h);
+        flashAlpha *= 0.85;
+      }
+    }
+    render();
+  </script>
+</body>
+</html>
